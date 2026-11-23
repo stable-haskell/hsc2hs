@@ -3,9 +3,19 @@ module Main where
 import BDD
 import ATTParser
 import Flags
+import ASM (asmOverrideHeader, decodeAsmChunks, parseAsmOps)
 
+import Control.Exception (bracket, evaluate)
 import Control.Monad (forM_)
+import qualified Data.Map.Strict as Map
+import Data.List (isInfixOf)
 import System.Console.GetOpt
+import System.Directory (getTemporaryDirectory, removeFile)
+import System.Exit (ExitCode(..))
+import System.IO (hClose, hPutStr, openTempFile)
+import System.IO.Error (catchIOError)
+import System.Process (readProcessWithExitCode)
+import Test.Tasty.HUnit (assertFailure)
 
 main :: IO ()
 main = specMain $ do
@@ -81,6 +91,40 @@ main = specMain $ do
       files `shouldBe` []
       errs `shouldBe` []
 
+  describe "cross asm integer lanes" $ do
+    -- GCC 14 prints the low lane of 0x80000000 as -2147483648. Widening
+    -- that decimal to Word64 before combining it with the high lane yields
+    -- 18446744071562067968.
+    it "treats a negative low lane as a uint32" $
+      printfChunk "%llu" ["INT 0 -2147483648 0"]
+        >>= (`shouldBe` Right "2147483648")
+    it "does not smear a negative low lane into INT64_MAX" $
+      printfChunk "%llu" ["INT 2147483647 -1 0"]
+        >>= (`shouldBe` Right "9223372036854775807")
+    it "keeps the sign flag for INT64_MIN" $
+      printfChunk "%lld" ["INT -2147483648 0 1"]
+        >>= (`shouldBe` Right "-9223372036854775808")
+
+  describe "cross asm string records" $ do
+    it "rejects a short record" $
+      decodeChunk ["CONST_STR", "STR_BEGIN 10", "S8 65 66 67 68 69 70 71 72", "STR_END"]
+        `shouldBe` Left "hsc2hs: short string record: expected 10 bytes, got 8"
+    it "rejects an oversize marker" $
+      decodeChunk ["ERROR string_exceeds_512"]
+        `shouldBe` Left "hsc2hs: string_exceeds_512"
+
+    it "keeps the final byte of a 511-byte string" $
+      emittedConstStr (replicate 510 'A' ++ "Z")
+    it "keeps the final byte of a 512-byte string" $
+      emittedConstStr (replicate 511 'A' ++ "Z")
+    it "emits only an error marker for a 513-byte string" $ do
+      asm <- compileConstStr (replicate 512 'A' ++ "Z")
+      ("ERROR string_exceeds_512" `isInfixOf` asm) `shouldBe` True
+      ("STR_BEGIN" `isInfixOf` asm) `shouldBe` False
+      case decodeAsmChunks (parseAsmOps asm) of
+        Left err -> err `shouldBe` "hsc2hs: string_exceeds_512"
+        Right _  -> assertFailure "513-byte string decoded"
+
 configMode :: Mode -> (ConfigM Maybe -> a) -> Maybe a
 configMode (UseConfig c) f = Just (f c)
 configMode _             _ = Nothing
@@ -88,3 +132,58 @@ configMode _             _ = Nothing
 configModeMaybe :: Mode -> (ConfigM Maybe -> Maybe a) -> Maybe a
 configModeMaybe (UseConfig c) f = f c
 configModeMaybe _             _ = Nothing
+
+asciiRec :: String -> String
+asciiRec payload = ".ascii \"@HSC@" ++ payload ++ "\\n\"\n"
+
+decodeChunk :: [String] -> Either String String
+decodeChunk ops =
+    fmap (Map.findWithDefault "" 0 . snd) $
+        decodeAsmChunks $ parseAsmOps $ concat $
+            asciiRec "CHUNK_BEGIN 0" : map asciiRec ops ++ [asciiRec "CHUNK_END 0"]
+
+-- Format string, then one integer record, rendered by the cross printf decoder.
+printfChunk :: String -> [String] -> IO (Either String String)
+printfChunk fmt ints = pure $ decodeChunk $
+    ["PRINTF_BEGIN", "STR_BEGIN " ++ show (length fmt), s8 fmt, "STR_END"] ++ ints ++ ["PRINTF_END"]
+  where
+    s8 s =
+        let bytes = map (show . fromEnum) s ++ replicate (8 - length s) "0"
+        in unwords ("S8" : bytes)
+
+emittedConstStr :: String -> IO ()
+emittedConstStr s = do
+    asm <- compileConstStr s
+    case decodeAsmChunks (parseAsmOps asm) of
+        Left err -> assertFailure err
+        Right (_, m) ->
+            Map.lookup 0 m `shouldBe` Just ("\"" ++ s ++ "\"")
+
+compileConstStr :: String -> IO String
+compileConstStr s = do
+    tmp <- getTemporaryDirectory
+    bracket (openTempFile tmp "hsc-str-.c") cleanup $ \(cPath, h) -> do
+        hPutStr h $ concat
+            [ asmOverrideHeader
+            , "void probe(void) {\n"
+            , "  HSC_CHUNK_BEGIN(0);\n"
+            , "  hsc_const_str(\"", s, "\");\n"
+            , "  HSC_CHUNK_END(0);\n"
+            , "}\n"
+            ]
+        hClose h
+        let sPath = cPath ++ ".s"
+        (code, _, err) <- readProcessWithExitCode "cc"
+            ["-S", "-O2", "-std=gnu17", cPath, "-o", sPath] ""
+        case code of
+            ExitFailure n -> assertFailure ("cc exited " ++ show n ++ "\n" ++ err)
+            ExitSuccess -> do
+                asm <- readFile sPath
+                _ <- evaluate (length asm)
+                pure asm
+  where
+    cleanup (cPath, h) = do
+        hClose h `catchIOError` \_ -> pure ()
+        removeQuiet cPath
+        removeQuiet (cPath ++ ".s")
+    removeQuiet p = removeFile p `catchIOError` \_ -> pure ()

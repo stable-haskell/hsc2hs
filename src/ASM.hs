@@ -17,7 +17,7 @@ import Data.Int (Int8, Int16, Int32, Int64)
 import Data.List (isPrefixOf)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Word (Word64)
+import Data.Word (Word32, Word64)
 import Numeric (showHex, showOct)
 import System.Directory (removeFile)
 import System.Environment (lookupEnv)
@@ -58,6 +58,7 @@ data AsmOp
     | OpHaskellize
     | OpMangle
     | OpTypeMarkup
+    | OpError !String
     | OpInt !Integer !Word64 !Bool
     | OpStrBegin !Int
     | OpStrBytes ![Int]
@@ -166,24 +167,32 @@ asmOverrideHeader = unlines
     , "/* A literal's __builtin_strlen is an integer constant. A pointer that"
     , " * becomes a literal only after stores are propagated is lowered to a"
     , " * libc strlen under -ffreestanding, which is not an \"i\" immediate, so"
-    , " * that case scans bytes instead. */"
+    , " * that case scans bytes instead. Strings longer than 512 bytes emit"
+    , " * only @HSC@ERROR. cc -S never assembles a .error directive, and a"
+    , " * STR_BEGIN that advertises more bytes than the S8 records hold is"
+    , " * silent truncation. */"
     , "#define HSC_EMIT_STR(s) do { \\"
     , "    size_t _hsc_n; \\"
     , "    const char *_hsc_s; \\"
+    , "    int _hsc_over; \\"
+    , "    _hsc_s = (const char *)(s); \\"
+    , "    _hsc_over = 0; \\"
     , "    if (__builtin_constant_p(__builtin_strlen(s))) { \\"
     , "        _hsc_n = __builtin_strlen(s); \\"
-    , "        _hsc_s = (const char *)(s); \\"
+    , "        if (_hsc_n > 512) _hsc_over = 1; \\"
     , "    } else { \\"
-    , "        _hsc_s = (const char *)(s); \\"
     , "        _hsc_n = 0; \\"
     , "        while (_hsc_n < 512 && _hsc_s[_hsc_n] != 0) _hsc_n++; \\"
+    , "        if (_hsc_n == 512 && _hsc_s[512] != 0) _hsc_over = 1; \\"
     , "    } \\"
-    , "    if (_hsc_n == 512 && _hsc_s[512] != 0) \\"
-    , "        __asm__ volatile (\".error \\\"hsc2hs string > 512 bytes\\\"\"); \\"
-    , "    __asm__ volatile (\"\\n.ascii \\\"@HSC@STR_BEGIN %[n]\\\\n\\\"\\n\" :: [n]\"i\"(_hsc_n) : \"memory\"); \\"
-    , "    HSC_S64(_hsc_s, 0);   HSC_S64(_hsc_s, 64);  HSC_S64(_hsc_s, 128); HSC_S64(_hsc_s, 192); \\"
-    , "    HSC_S64(_hsc_s, 256); HSC_S64(_hsc_s, 320); HSC_S64(_hsc_s, 384); HSC_S64(_hsc_s, 448); \\"
-    , "    HSC_RAW(\"STR_END\"); \\"
+    , "    if (_hsc_over) { \\"
+    , "        HSC_RAW(\"ERROR string_exceeds_512\"); \\"
+    , "    } else { \\"
+    , "        __asm__ volatile (\"\\n.ascii \\\"@HSC@STR_BEGIN %[n]\\\\n\\\"\\n\" :: [n]\"i\"(_hsc_n) : \"memory\"); \\"
+    , "        HSC_S64(_hsc_s, 0);   HSC_S64(_hsc_s, 64);  HSC_S64(_hsc_s, 128); HSC_S64(_hsc_s, 192); \\"
+    , "        HSC_S64(_hsc_s, 256); HSC_S64(_hsc_s, 320); HSC_S64(_hsc_s, 384); HSC_S64(_hsc_s, 448); \\"
+    , "        HSC_RAW(\"STR_END\"); \\"
+    , "    } \\"
     , "} while (0)"
     , ""
     , "/* A non-constant address (const char[], or a field pointer stored from"
@@ -358,11 +367,18 @@ parseAsmOps = concatMap extractFromLine . lines
     parsePayload ("HASKELLIZE":_)    = Just OpHaskellize
     parsePayload ("MANGLE":_)        = Just OpMangle
     parsePayload ("TYPEMARKUP":_)    = Just OpTypeMarkup
+    parsePayload ("ERROR":msg)       = Just (OpError (unwords msg))
     parsePayload ("STR_BEGIN":n:_)   = Just (OpStrBegin (fromInteger (imm n)))
     parsePayload ("S8":bs)           = Just (OpStrBytes (map (fromInteger . imm) (take 8 bs)))
     parsePayload ("STR_END":_)       = Just OpStrEnd
+    -- GCC prints a uint32 immediate with the high bit set as a negative
+    -- decimal (`0x80000000` as `-2147483648`, `0xffffffff` as `-1`).
+    -- `fromInteger` of that negative value to Word64 fills the upper
+    -- lane. Mask each lane to Word32 first; the sign flag stays separate.
     parsePayload ("INT":hi:lo:neg:_) =
-        let !u64   = (fromInteger (imm hi) `shiftL` 32) .|. fromInteger (imm lo) :: Word64
+        let hi32   = fromInteger (imm hi) :: Word32
+            lo32   = fromInteger (imm lo) :: Word32
+            !u64   = (fromIntegral hi32 `shiftL` 32) .|. fromIntegral lo32 :: Word64
             !isNeg = imm neg /= 0
             !sVal  = if isNeg
                         then toInteger (fromIntegral u64 :: Int64)
@@ -373,6 +389,7 @@ parseAsmOps = concatMap extractFromLine . lines
 decodeAsmChunks :: [AsmOp] -> Either String (AbiWidths, Map Int String)
 decodeAsmChunks = goTop defaultAbi Map.empty
   where
+    goTop _    _   (OpError msg : _) = Left ("hsc2hs: " ++ msg)
     goTop !abi !acc [] = Right (abi, acc)
     goTop _    !acc (OpAbi abi' : ops) = goTop abi' acc ops
     goTop !abi !acc (OpChunkBegin cid : ops) = do
@@ -417,6 +434,7 @@ decodeAsmChunks = goTop defaultAbi Map.empty
         s         <- expectStr "typemarkup" v
         goChunk abi cid (markupType s : buf) ops1
     goChunk _ cid _ [] = Left ("unterminated CHUNK_BEGIN " ++ show cid)
+    goChunk _ _ _ (OpError msg : _) = Left ("hsc2hs: " ++ msg)
     goChunk _ _ _ (op : _) = Left ("unexpected op inside chunk: " ++ show op)
 
     expectStr _   (VStr s) = Right s
@@ -427,12 +445,18 @@ decodeAsmChunks = goTop defaultAbi Map.empty
         (v, rest) <- readVal ops
         readPrintfArgs (v : acc) rest
 
+    readVal (OpError msg : _)     = Left ("hsc2hs: " ++ msg)
     readVal (OpInt s u n : rest)  = Right (VInt s u n, rest)
     readVal (OpStrBegin n : rest) = readStr n [] rest
     readVal ops = Left ("expected value record, got: " ++ show (take 3 ops))
 
     readStr len !acc (OpStrBytes bs : rest) = readStr len (acc ++ bs) rest
-    readStr len !acc (OpStrEnd : rest)      = Right (VStr (map chr (take len acc)), rest)
+    readStr len !acc (OpStrEnd : rest)
+        | got < len = Left ("hsc2hs: short string record: expected "
+                            ++ show len ++ " bytes, got " ++ show got)
+        | otherwise = Right (VStr (map chr (take len acc)), rest)
+      where
+        got = length acc
     readStr _ _ ops = Left ("malformed string record near: " ++ show (take 3 ops))
 
 formatConstStr :: String -> String
