@@ -60,6 +60,7 @@ Executable hsc2hs
     Main-Is: Main.hs
     Hs-Source-Dirs: src/
     Other-Modules:
+        ASM
         C
         Common
         CrossCodegen
@@ -95,10 +96,19 @@ Executable hsc2hs
 test-suite spec
   main-is:           Spec.hs
   hs-source-dirs:    src/ test/
-  other-modules:     ATTParser Flags BDD
+  other-modules:     ASM
+                     ATTParser
+                     BDD
+                     Common
+                     Compat.ResponseFile
+                     Compat.TempFile
+                     Flags
   ghc-options:       -Wall -threaded
   type:              exitcode-stdio-1.0
   build-depends:     base                 >= 4.3.0   && < 4.22,
+                     containers           >= 0.4.0   && < 0.9,
+                     directory            >= 1.1.0   && < 1.4,
+                     process              >= 1.1.0   && < 1.7,
                      tasty                >= 1.5     && < 1.6,
                      tasty-hunit          >= 0.10    && < 0.11
 
