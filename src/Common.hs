@@ -1,7 +1,10 @@
 {-# LANGUAGE CPP #-}
 module Common where
 
-#if MIN_VERSION_base(4,6,0)
+#if defined(__MHS__)
+import Prelude hiding ( Foldable(..), elem, foldl, foldl1, foldr, foldr1
+                      , length, maximum, minimum, null, product, sum )
+#elif MIN_VERSION_base(4,6,0)
 import Prelude hiding ( Foldable(..) )
 #else
 import Data.List ( foldl' )

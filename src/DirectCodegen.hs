@@ -6,7 +6,10 @@ The standard mode for hsc2hs: generates a C file which is
 compiled and run; the output of that program is the .hs file.
 -}
 
-#if MIN_VERSION_base(4,6,0)
+#if defined(__MHS__)
+import Prelude hiding ( Foldable(..), elem, foldl, foldl1, foldr, foldr1
+                      , length, maximum, minimum, null, product, sum )
+#elif MIN_VERSION_base(4,6,0)
 import Prelude hiding ( Foldable(..) )
 #else
 import Data.List ( foldl' )
